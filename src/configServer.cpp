@@ -1279,7 +1279,7 @@ static void handleAbout(Request *req, Response *res) {
   page += keyValue("GPS Jamming Level", gps.getLastJamInd());
   page += keyValue("GPS baud rate", gps.getBaudRate());
   page += keyValue("GPS ALP bytes", gps.getNumberOfAlpBytesSent());
-  if (gps.is_neo6()) {
+  if (gps.moduleIdentified()) {
     page += keyValue("Backup at startup", gps.getStartupBackupSummary());
   }
   page += keyValue("GPS messages", gps.getMessagesHtml());

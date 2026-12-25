@@ -39,6 +39,8 @@ constexpr uint32_t TIMEGPS_POLL_INTERVAL_MS = 2000;
 constexpr uint32_t RECOVERY_STAGE1_S = 90;
 constexpr uint32_t RECOVERY_STAGE2_S = 240;
 constexpr uint32_t RECOVERY_REPEAT_S = 900;
+constexpr uint32_t LAST_SEEN_STORE_INTERVAL_MS = 15 * 60 * 1000;
+constexpr uint32_t BACKUP_POLL_INTERVAL_MS = 500;
 
 const String Gps::INF_SEVERITY_STRING[] = {
   String("ERR"), String("WRN"), String("NTC"),
@@ -76,7 +78,8 @@ String Gps::hw() const {
 
 void Gps::begin() {
   setBaud();
-  if (is_neo6()) {
+  if (moduleIdentified()) {
+    // before the reset, which also resets the uptime of the module
     checkBackupData();
   }
   softResetGps();
@@ -477,6 +480,7 @@ void Gps::softResetGps() {
 void Gps::coldStartGps() {
   log_i("Cold-Start GPS!");
   handle();
+  forgetLastSeen();
   const uint8_t UBX_CFG_RST[] = {0xFF, 0xFF, 0x00, 0x00}; 
   // we had the case where the reset took several seconds
   // see https://github.com/openbikesensor/OpenBikeSensorFirmware/issues/309
@@ -646,6 +650,16 @@ void Gps::pollStatistics() {
   }
 }
 
+static const char *backupClockName(GpsBackupClock clock) {
+  switch (clock) {
+    case GpsBackupClock::NOT_POWERED_OFF: return "not powered off";
+    case GpsBackupClock::RETAINED: return "retained";
+    case GpsBackupClock::LOST: return "lost";
+    default: return "unknown";
+  }
+}
+
+/* Check what survived in the battery backed memory of the module. */
 void Gps::checkBackupData() {
   mBbrAlmCount = 0;
   mBbrEphCount = 0;
@@ -653,47 +667,132 @@ void Gps::checkBackupData() {
   mBbrAlmReplies = 0;
   mBbrEphReplies = 0;
   mBbrTimeReplied = false;
+  mBbrUptimeReplied = false;
   mCheckingBackupData = true;
   const uint32_t baudRate = mSerial.baudRate();
   const uint32_t waitScale = baudRate > 0 && baudRate < 115200 ? 115200 / baudRate : 1;
 
-  // The module answers each poll with 32 messages (one per SV). It ignores
-  // further polls while it is still sending, so wait for all replies.
-  sendUbx(UBX_MSG::AID_ALM);
-  uint32_t start = millis();
-  while (mBbrAlmReplies < 32 && millis() - start < 800 * waitScale) {
-    handle();
-  }
-  sendUbx(UBX_MSG::AID_EPH);
-  start = millis();
-  while (mBbrEphReplies < 32 && millis() - start < 1000 * waitScale) {
-    handle();
-  }
-  sendUbx(UBX_MSG::NAV_TIMEGPS);
-  start = millis();
-  while (!mBbrTimeReplied && millis() - start < 300 * waitScale) {
-    handle();
+  if (is_neo6()) {
+    // The module answers each poll with 32 messages (one per SV). It ignores
+    // further polls while it is still sending, so wait for all replies.
+    sendUbx(UBX_MSG::AID_ALM);
+    uint32_t start = millis();
+    while (mBbrAlmReplies < 32 && millis() - start < 800 * waitScale) {
+      handle();
+    }
+    sendUbx(UBX_MSG::AID_EPH);
+    start = millis();
+    while (mBbrEphReplies < 32 && millis() - start < 1000 * waitScale) {
+      handle();
+    }
   }
 
+  // The answer might only be sent with the next navigation epoch (1s). Ask
+  // again if the time is not valid, the module might still be starting.
+  const uint32_t timeoutMs = waitScale > 1 ? 3000 : 1500;
+  const uint32_t start = millis();
+  uint32_t lastPoll = start - BACKUP_POLL_INTERVAL_MS;
+  while (!(mBbrUptimeReplied && mBbrRtcValid) && millis() - start < timeoutMs) {
+    if (millis() - lastPoll >= BACKUP_POLL_INTERVAL_MS) {
+      lastPoll = millis();
+      if (!mBbrUptimeReplied) {
+        sendUbx(UBX_MSG::NAV_STATUS);
+      }
+      if (!mBbrRtcValid) {
+        sendUbx(UBX_MSG::NAV_TIMEGPS);
+      }
+    }
+    if (!handle()) {
+      delay(1);
+    }
+  }
   mCheckingBackupData = false;
-  addStatisticsMessage(String("BBR: alm ") + String(mBbrAlmCount)
-                       + " eph " + String(mBbrEphCount)
-                       + " rtc " + (mBbrRtcValid ? "ok" : "no"));
+
+  mBackupClock = GpsBackup::evaluateClock(mBbrUptimeReplied, mBbrGpsUptimeMs, mBbrEspUptimeMs,
+                                          mBbrTimeReplied, mBbrRtcValid);
+  mPreviousLastSeen = GpsBackupState::loadLastSeen();
+  mLastSeenStored = mPreviousLastSeen != 0;
+  if (mBackupClock == GpsBackupClock::NOT_POWERED_OFF) {
+    mPreviousLastSeen = 0;
+  } else if (mBackupClock == GpsBackupClock::LOST) {
+    // Without a time sync in this run, the next start would find the clock
+    // lost again. Do not blame the backup supply twice for the same loss.
+    forgetLastSeen();
+  }
+  mBackupChecked = true;
+
+  String message = "BBR: ";
+  if (is_neo6()) {
+    message += String("alm ") + String(mBbrAlmCount) + " eph " + String(mBbrEphCount) + " ";
+  }
+  message += String("rtc ") + (mBbrTimeReplied ? (mBbrRtcValid ? "ok" : "no") : "?");
+  message += String(" clock ") + backupClockName(mBackupClock);
+  addStatisticsMessage(message);
+}
+
+bool Gps::backupCheckComplete() const {
+  return mBbrTimeReplied && (!is_neo6() || (mBbrAlmReplies >= 32 && mBbrEphReplies >= 32));
+}
+
+void Gps::trackLastSeen(uint32_t utc) {
+  if (!mBackupChecked) {
+    return;
+  }
+  if (mPreviousLastSeen != 0) {
+    mSecondsOff = GpsBackup::secondsOff(mPreviousLastSeen, utc, millis() / 1000);
+    mPreviousLastSeen = 0;
+    if (mSecondsOff != 0) {
+      addStatisticsMessage(String("BBR: clock ") + backupClockName(mBackupClock) + " after "
+                           + String(mSecondsOff / 3600.0, 1) + "h off");
+    }
+  }
+  if (mLastSeenStoredMs == 0 || millis() - mLastSeenStoredMs >= LAST_SEEN_STORE_INTERVAL_MS) {
+    // Also after a failure do not retry before the next interval.
+    mLastSeenStoredMs = millis();
+    if (GpsBackupState::saveLastSeen(utc)) {
+      mLastSeenStored = true;
+    } else {
+      log_e("Could not store the last GPS time");
+    }
+  }
+}
+
+void Gps::forgetLastSeen() {
+  mLastSeenStoredMs = 0; // store again with the next time sync
+  if (!mLastSeenStored) {
+    return;
+  }
+  if (GpsBackupState::clear()) {
+    mLastSeenStored = false;
+  } else {
+    log_e("Could not clear the last GPS time");
+  }
 }
 
 String Gps::getStartupBackupSummary() const {
   const bool detected = mBbrAlmCount > 0 || mBbrEphCount > 0 || mBbrRtcValid;
-  const bool complete = mBbrAlmReplies >= 32 && mBbrEphReplies >= 32 && mBbrTimeReplied;
+  const bool complete = backupCheckComplete();
   String summary = detected ? "Detected" : complete ? "None detected" : "Inconclusive";
   if (detected && !complete) {
     summary += " (partial)";
   }
-  summary += "<br>Almanac ";
-  summary += String(mBbrAlmCount);
-  summary += " / Ephemeris ";
-  summary += String(mBbrEphCount);
-  summary += " / Time ";
+  summary += "<br>";
+  if (is_neo6()) {
+    summary += "Almanac ";
+    summary += String(mBbrAlmCount);
+    summary += " / Ephemeris ";
+    summary += String(mBbrEphCount);
+    summary += " / ";
+  }
+  summary += "Time ";
   summary += mBbrTimeReplied ? (mBbrRtcValid ? "valid" : "invalid") : "unknown";
+  summary += "<br>Clock ";
+  summary += backupClockName(mBackupClock);
+  if (mSecondsOff != 0) {
+    summary += " after ";
+    summary += String(mSecondsOff / 3600.0, 1);
+    summary += "h off";
+  }
   return summary;
 }
 
@@ -725,6 +824,7 @@ void Gps::persistRecoveryState(uint32_t accumulatedS) {
 }
 
 void Gps::resetNavData() {
+  forgetLastSeen(); // the reset includes the RTC
   const uint8_t UBX_CFG_RST[] = {0x31, 0x01, 0x02, 0x00};
   sendUbx(UBX_MSG::CFG_RST, UBX_CFG_RST, sizeof(UBX_CFG_RST));
   waitForRestart(2000);
@@ -1294,7 +1394,7 @@ void Gps::showNeo6WaitStatus() const {
                                     + String(mSvStrong) + "/" + String(mSvUsed)
                                     + " best " + String(mSvBestCno));
   if (mBbrAlmCount == 0 && mBbrEphCount == 0 && !mBbrRtcValid) {
-    obsDisplay->showTextOnGrid(0, 3, "BBR empty");
+    obsDisplay->showTextOnGrid(0, 3, backupCheckComplete() ? "BBR empty" : "BBR ?");
   } else {
     obsDisplay->showTextOnGrid(0, 3, String("BBR a") + String(mBbrAlmCount)
                                       + " e" + String(mBbrEphCount)
@@ -1682,6 +1782,12 @@ void Gps::parseUbxMessage() {
             mGpsBuffer.navStatus.msss, mGpsBuffer.navStatus.ttff,
             mGpsBuffer.navStatus.gpsFix);
       mGpsUptime = mGpsBuffer.navStatus.msss;
+      if (mCheckingBackupData) {
+        mBbrUptimeReplied = true;
+        mBbrGpsUptimeMs = mGpsUptime;
+        mBbrEspUptimeMs = millis();
+        break; // no AID-INI now, it would set the clock we want to check
+      }
       if (mGpsBuffer.navStatus.ttff != 0) {
         addStatisticsMessage("TimeToFix: " + String(mGpsBuffer.navStatus.ttff) + "ms");
       } else if (!mAidIniSent and is_neo6()) {
@@ -1971,6 +2077,7 @@ void Gps::handleUbxNavTimeGps(const GpsBuffer::UbxNavTimeGps &message, const uin
   }
   String oldTime = TimeUtils::dateTimeToString();
   TimeUtils::setClockByGps(message.iTow, message.fTow, message.week);
+  trackLastSeen(TimeUtils::gpsToUtc(message.week, message.iTow / 1000));
   String newTime = TimeUtils::dateTimeToString();
   if (oldTime != newTime) {
     log_i("TIMEGPS set: %s -> %s", oldTime.c_str(), newTime.c_str());

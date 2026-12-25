@@ -66,6 +66,13 @@ jobs:
           tests/gpsrecord/test_gpsrecord.cpp src/gpsrecord.cpp -o "$RUNNER_TEMP/gpsrecord"
         "$RUNNER_TEMP/gpsrecord"
 
+    - name: Test GPS backup supply evaluation without a device
+      run: |
+        c++ -std=c++17 -Wall -Wextra -Werror -pedantic \
+          -fsanitize=undefined -fno-sanitize-recover=undefined -Isrc/utils \
+          tests/gpsbackup/test_gpsbackup.cpp src/utils/gpsbackup.cpp -o "$RUNNER_TEMP/gpsbackup"
+        "$RUNNER_TEMP/gpsbackup"
+
     - name: Test OBS smoke tool without a device
       run: |
         python -m pip install pyserial==3.5 urllib3==2.6.3

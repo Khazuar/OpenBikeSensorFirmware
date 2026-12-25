@@ -29,6 +29,7 @@
 #include <array>
 #include <cstddef>
 #include "utils/alpdata.h"
+#include "utils/gpsbackup.h"
 #include "config.h" // PrivacyArea
 #include "displays.h"
 #include "gpsrecord.h"
@@ -693,6 +694,20 @@ class Gps {
     bool mBbrTimeReplied = false;
     bool mBbrRtcValid = false;
     bool mCheckingBackupData = false;
+    /* NAV-STATUS uptime as received by checkBackupData(), and millis() then. */
+    bool mBbrUptimeReplied = false;
+    uint32_t mBbrGpsUptimeMs = 0;
+    uint32_t mBbrEspUptimeMs = 0;
+    GpsBackupClock mBackupClock = GpsBackupClock::UNKNOWN;
+    /* Set after checkBackupData(), the stored GPS time must not be touched before. */
+    bool mBackupChecked = false;
+    /* Last GPS time (unix time) of the previous run, 0 if unknown or already evaluated. */
+    uint32_t mPreviousLastSeen = 0;
+    /* How long the OBS was off, known after the first time sync, 0 if unknown. */
+    uint32_t mSecondsOff = 0;
+    /* Is there a GPS time in the NVS, and when (millis ticker) was it stored? */
+    bool mLastSeenStored = false;
+    uint32_t mLastSeenStoredMs = 0;
     bool mConfigWasResent = false;
     String mSwVersionShort;
     /* If true a outdated gps cfg was detected. */
@@ -714,6 +729,11 @@ class Gps {
     void showNeo6WaitStatus() const;
 
     void checkBackupData();
+    bool backupCheckComplete() const;
+    /* To be called with the UTC time received from satellites. */
+    void trackLastSeen(uint32_t utc);
+    /* To be called when we reset the clock of the module ourselves. */
+    void forgetLastSeen();
 
     void loadRecoveryState();
     void persistRecoveryState(uint32_t accumulatedS);
