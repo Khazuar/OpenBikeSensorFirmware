@@ -203,8 +203,9 @@ bool CSVFileWriter::append(DataSet &set) {
     NoPrivacy : Privacy areas are ignored, but the value "insidePrivacyArea" will be 1 inside
     OverridePrivacy : When selected, a full set is written, when a value was confirmed, even inside the privacy area
   */
-  if (set.isInsidePrivacyArea
-    && ((config.privacyConfig & AbsolutePrivacy) || ((config.privacyConfig & OverridePrivacy) && !set.confirmed))) {
+  const bool overridden = (config.privacyConfig & OverridePrivacy) && set.confirmed;
+  if (set.isInsidePrivacyArea && !overridden
+    && (config.privacyConfig & (AbsolutePrivacy | OverridePrivacy))) {
     return true;
   }
 
